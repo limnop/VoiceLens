@@ -16,6 +16,8 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -24,6 +26,8 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.IOException;
+import java.security.GeneralSecurityException;
 import java.util.Locale;
 
 import static com.voicelens.BubbleSettings.*;
@@ -37,10 +41,13 @@ public final class MainActivity extends Activity {
     private SharedPreferences settings;
     private View preview;
     private Button colorPicker;
+    private QwenSettings qwenSettings;
+    private Button qwenButton;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         settings = preferences(this);
+        qwenSettings = new QwenSettings(this);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -81,6 +88,13 @@ public final class MainActivity extends Activity {
         actions.addView(stop, stopParams);
         addWithGap(content, actions, 20);
 
+        LinearLayout qwen = panel(content, "Qwen 朗读");
+        addWithGap(qwen, text("触发朗读时，文本会发送到阿里云百炼。", 13, MUTED), 6);
+        qwenButton = button("", false);
+        refreshQwenButton();
+        qwenButton.setOnClickListener(view -> configureQwen());
+        addWithGap(qwen, qwenButton, 8);
+
         LinearLayout appearance = panel(content, "悬浮球外观");
         LinearLayout previewRow = new LinearLayout(this);
         previewRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -109,6 +123,70 @@ public final class MainActivity extends Activity {
         LinearLayout clipboard = panel(content, "剪贴板");
         slider(clipboard, "有效时间", AGE, DEFAULT_AGE, 1, 120, " 秒");
         addWithGap(clipboard, text("符合时限的非空文本交给朗读模块后，系统当前剪贴板会被清空。", 13, MUTED), 4);
+    }
+
+    private void refreshQwenButton() {
+        qwenButton.setText(qwenSettings.hasKey() ? "管理 API Key" : "设置 API Key");
+    }
+
+    private void configureQwen() {
+        LinearLayout body = column();
+        body.setPadding(dp(24), dp(4), dp(24), 0);
+        body.addView(text("API Host", 14, INK));
+        EditText host = new EditText(this);
+        host.setSingleLine(true);
+        host.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        host.setText(qwenSettings.host());
+        body.addView(host);
+        addWithGap(body, text("工作空间密钥请填写百炼控制台的 API Host。", 13, MUTED), 4);
+        EditText key = new EditText(this);
+        key.setSingleLine(true);
+        key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        key.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        key.setSaveEnabled(false);
+        key.setHint(qwenSettings.hasKey() ? "留空保留已保存的 API Key" : "输入 API Key");
+        addWithGap(body, key, 12);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(body);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("Qwen 朗读设置")
+                .setView(scroll)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", null);
+        if (qwenSettings.hasKey()) {
+            builder.setNeutralButton("移除密钥", (dialog, which) -> {
+                qwenSettings.clearKey();
+                refreshQwenButton();
+            });
+        }
+        AlertDialog dialog = builder.create();
+        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(view -> {
+                    String apiHost;
+                    try {
+                        apiHost = QwenSettings.normalizeHost(host.getText().toString());
+                    } catch (IllegalArgumentException error) {
+                        host.setError("请输入百炼 API Host，例如 dashscope.aliyuncs.com");
+                        return;
+                    }
+                    String apiKey = key.getText().toString().trim();
+                    if (!(apiKey.isEmpty() && qwenSettings.hasKey()) && !QwenSettings.isValidKey(apiKey)) {
+                        key.setError("请输入有效的 API Key");
+                        return;
+                    }
+                    try {
+                        qwenSettings.save(apiHost, apiKey);
+                    } catch (GeneralSecurityException | IOException | RuntimeException error) {
+                        key.setError("无法加密保存 API Key");
+                        return;
+                    }
+                    key.getText().clear();
+                    refreshQwenButton();
+                    dialog.dismiss();
+                }));
+        dialog.show();
     }
 
     private void enableBubble() {

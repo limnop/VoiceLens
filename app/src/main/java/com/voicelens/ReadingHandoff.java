@@ -1,21 +1,27 @@
 package com.voicelens;
 
-import java.util.Objects;
-
 final class ReadingHandoff {
-    interface Reader {
-        boolean isReady();
-        void read(String text);
+    interface TextProcessor {
+        String process(String text) throws ProcessingException;
     }
 
-    private final Reader reader;
-
-    ReadingHandoff(Reader reader) {
-        this.reader = reader;
+    static final class ProcessingException extends Exception {
+        ProcessingException(String message) {
+            super(message);
+        }
     }
 
-    Runnable accept(String text) {
-        Objects.requireNonNull(text);
-        return reader.isReady() ? () -> reader.read(text) : null;
+    private final TextProcessor processor;
+
+    ReadingHandoff(TextProcessor processor) {
+        this.processor = processor;
+    }
+
+    String accept(String text) throws ProcessingException {
+        String processed = processor.process(text);
+        if (processed == null || processed.isEmpty()) {
+            throw new ProcessingException("The processor produced no text");
+        }
+        return processed;
     }
 }

@@ -13,26 +13,32 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.content.res.Configuration;
+import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
+import android.media.AudioAttributes;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
-import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 import android.widget.Toast;
+
+import java.io.IOException;
+import java.security.GeneralSecurityException;
 
 import static com.voicelens.BubbleSettings.*;
 
@@ -42,6 +48,8 @@ public final class BubbleService extends Service {
     private static final int IDLE_FLAGS = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
     private static final long FOCUS_TIMEOUT_MS = 750;
+    private static final int ORANGE_WAVE = 0xFFFF9D30;
+    private static final int RED_WAVE = 0xFFFF454F;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable focusTimeout = () -> {
@@ -52,9 +60,10 @@ public final class BubbleService extends Service {
             (preferences, key) -> updateBubble();
     private WindowManager windows;
     private WindowManager.LayoutParams layout;
-    private View bubble;
+    private BubbleView bubble;
     private SharedPreferences preferences;
-    private SystemSpeech speech;
+    private QwenSpeech speech;
+    private QwenSettings qwenSettings;
     private ReadingHandoff handoff;
     private long doubleTapTimestamp;
     private long tapTimestamp;
@@ -93,7 +102,7 @@ public final class BubbleService extends Service {
                 PixelFormat.TRANSLUCENT);
         layout.gravity = Gravity.TOP | Gravity.LEFT;
         layout.setTitle("VoiceLens");
-        bubble = new View(overlayContext) {
+        bubble = new BubbleView(overlayContext) {
             @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
                 super.onWindowFocusChanged(hasWindowFocus);
                 if (hasWindowFocus && awaitingFocus) {
@@ -103,6 +112,7 @@ public final class BubbleService extends Service {
                 }
             }
         };
+        bubble.setSoundEffectsEnabled(false);
         bubble.setContentDescription("朗读剪贴板");
         bubble.setOnClickListener(view -> requestRead(
                 doubleTapTimestamp == 0 ? System.currentTimeMillis() : doubleTapTimestamp));
@@ -135,8 +145,9 @@ public final class BubbleService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        speech = new SystemSpeech(this, () -> message("系统语音引擎朗读失败"));
-        handoff = new ReadingHandoff(speech);
+        qwenSettings = new QwenSettings(this);
+        speech = new QwenSpeech(() -> signal(RED_WAVE));
+        handoff = new ReadingHandoff(text -> text);
         preferences.registerOnSharedPreferenceChangeListener(settingsChanged);
         return START_NOT_STICKY;
     }
@@ -184,9 +195,8 @@ public final class BubbleService extends Service {
                 * preferences.getInt(X, DEFAULT_X) / 100f);
         layout.y = margin + Math.round(Math.max(0, height - size - 2 * margin)
                 * preferences.getInt(Y, DEFAULT_Y) / 100f);
-        // Low window opacity can make Android route taps to the app underneath.
-        bubble.setAlpha(preferences.getInt(OPACITY, DEFAULT_OPACITY) / 100f);
-        bubble.setBackground(circle(preferences.getInt(COLOR, DEFAULT_COLOR)));
+        bubble.setAppearance(preferences.getInt(COLOR, DEFAULT_COLOR),
+                preferences.getInt(OPACITY, DEFAULT_OPACITY) / 100f);
     }
 
     private void updateBubble() {
@@ -213,11 +223,17 @@ public final class BubbleService extends Service {
     }
 
     private void readClipboard() {
-        Runnable playback = null;
+        String playback;
+        String apiKey;
+        String host;
         String feedback = null;
         ClipboardManager clipboard = getSystemService(ClipboardManager.class);
         try {
             ClipDescription description = clipboard.getPrimaryClipDescription();
+            if (description == null) {
+                signal(Color.TRANSPARENT);
+                return;
+            }
             if (!isFresh(description) || !description.hasMimeType("text/*")) return;
 
             ClipData clip = clipboard.getPrimaryClip();
@@ -225,20 +241,39 @@ public final class BubbleService extends Service {
                 return;
             }
             StringBuilder text = new StringBuilder();
+            boolean hasTextItem = false;
             for (int i = 0; i < clip.getItemCount(); i++) {
                 CharSequence item = clip.getItemAt(i).getText();
-                if (item == null || item.toString().codePoints().allMatch(
+                if (item == null) continue;
+                hasTextItem = true;
+                if (item.toString().codePoints().allMatch(
                         character -> Character.isWhitespace(character) || Character.isSpaceChar(character))) {
                     continue;
                 }
                 if (text.length() != 0) text.append('\n');
                 text.append(item);
             }
-            if (text.length() == 0) return;
+            if (text.length() == 0) {
+                if (hasTextItem) signal(Color.TRANSPARENT);
+                return;
+            }
 
-            Runnable accepted = handoff.accept(text.toString());
-            if (accepted == null) {
-                feedback = "系统语音引擎尚未就绪";
+            try {
+                playback = handoff.accept(text.toString());
+            } catch (ReadingHandoff.ProcessingException | RuntimeException error) {
+                signal(ORANGE_WAVE);
+                return;
+            }
+
+            try {
+                host = QwenSettings.normalizeHost(qwenSettings.host());
+                apiKey = qwenSettings.readKey();
+            } catch (GeneralSecurityException | IOException | RuntimeException error) {
+                signal(RED_WAVE);
+                return;
+            }
+            if (!QwenSettings.isValidKey(apiKey)) {
+                signal(RED_WAVE);
                 return;
             }
             ClipDescription current = clipboard.getPrimaryClipDescription();
@@ -250,19 +285,27 @@ public final class BubbleService extends Service {
                 feedback = "无法清空当前剪贴板";
                 return;
             }
-            playback = accepted;
         } catch (SecurityException error) {
             feedback = "系统限制了剪贴板访问";
+            return;
         } finally {
             releaseFocus();
             if (feedback != null) message(feedback);
         }
-        if (playback != null) {
-            try {
-                playback.run();
-            } catch (IllegalStateException error) {
-                message("系统语音引擎朗读失败");
-            }
+        try {
+            speech.read(playback, host, apiKey);
+        } catch (RuntimeException error) {
+            signal(RED_WAVE);
+        }
+    }
+
+    private void signal(int color) {
+        if (bubble == null || !bubble.isAttachedToWindow()) return;
+        bubble.showRipple(color);
+        Vibrator vibrator = getSystemService(Vibrator.class);
+        if (vibrator != null && vibrator.hasVibrator()) {
+            vibrator.vibrate(VibrationEffect.createOneShot(40, VibrationEffect.DEFAULT_AMPLITUDE),
+                    new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build());
         }
     }
 
