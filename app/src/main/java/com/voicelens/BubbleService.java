@@ -28,6 +28,7 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.view.Display;
 import android.view.GestureDetector;
 import android.view.Gravity;
@@ -54,6 +55,7 @@ public final class BubbleService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable focusTimeout = () -> {
         releaseFocus();
+        setPhase(BubbleView.Phase.IDLE);
         message("无法取得读取剪贴板所需的窗口焦点");
     };
     private final SharedPreferences.OnSharedPreferenceChangeListener settingsChanged =
@@ -65,6 +67,16 @@ public final class BubbleService extends Service {
     private QwenSpeech speech;
     private QwenSettings qwenSettings;
     private ReadingHandoff handoff;
+    private BubbleView.Phase phase = BubbleView.Phase.IDLE;
+    private boolean gestureCanStart;
+    private boolean dragging;
+    private float dragStartX;
+    private float dragStartY;
+    private int dragWindowX;
+    private int dragWindowY;
+    private int positionMargin;
+    private int positionRangeX;
+    private int positionRangeY;
     private long doubleTapTimestamp;
     private long tapTimestamp;
     private int maxAgeSeconds;
@@ -113,17 +125,28 @@ public final class BubbleService extends Service {
             }
         };
         bubble.setSoundEffectsEnabled(false);
-        bubble.setContentDescription("朗读剪贴板");
-        bubble.setOnClickListener(view -> requestRead(
-                doubleTapTimestamp == 0 ? System.currentTimeMillis() : doubleTapTimestamp));
+        setPhase(BubbleView.Phase.IDLE);
+        bubble.setOnClickListener(view -> {
+            if (phase == BubbleView.Phase.IDLE) {
+                requestRead(doubleTapTimestamp == 0 ? System.currentTimeMillis() : doubleTapTimestamp);
+            } else {
+                stopReading();
+            }
+        });
         GestureDetector taps = new GestureDetector(overlayContext,
                 new GestureDetector.SimpleOnGestureListener() {
                     @Override public boolean onDown(MotionEvent event) {
+                        gestureCanStart = phase == BubbleView.Phase.IDLE;
+                        return true;
+                    }
+
+                    @Override public boolean onSingleTapUp(MotionEvent event) {
+                        if (!gestureCanStart && phase != BubbleView.Phase.IDLE) bubble.performClick();
                         return true;
                     }
 
                     @Override public boolean onDoubleTapEvent(MotionEvent event) {
-                        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                        if (gestureCanStart && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                             doubleTapTimestamp = System.currentTimeMillis()
                                     - (SystemClock.uptimeMillis() - event.getEventTime());
                             bubble.performClick();
@@ -131,9 +154,36 @@ public final class BubbleService extends Service {
                         }
                         return true;
                     }
+
+                    @Override public void onLongPress(MotionEvent event) {
+                        dragging = true;
+                        dragStartX = event.getRawX();
+                        dragStartY = event.getRawY();
+                        dragWindowX = layout.x;
+                        dragWindowY = layout.y;
+                        bubble.setDragging(true);
+                        vibrate(16, 64);
+                    }
                 });
         bubble.setOnTouchListener((view, event) -> {
             taps.onTouchEvent(event);
+            if (dragging) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_MOVE:
+                        moveBubble(event);
+                        break;
+                    case MotionEvent.ACTION_UP:
+                        moveBubble(event);
+                        finishDrag();
+                        break;
+                    case MotionEvent.ACTION_CANCEL:
+                    case MotionEvent.ACTION_POINTER_DOWN:
+                        finishDrag();
+                        break;
+                    default:
+                        break;
+                }
+            }
             return true;
         });
         applyBubbleSettings();
@@ -146,7 +196,16 @@ public final class BubbleService extends Service {
             return START_NOT_STICKY;
         }
         qwenSettings = new QwenSettings(this);
-        speech = new QwenSpeech(() -> signal(RED_WAVE));
+        speech = new QwenSpeech(new QwenSpeech.Listener() {
+            @Override public void onPlaying() {
+                setPhase(BubbleView.Phase.PLAYING);
+            }
+
+            @Override public void onFinished(boolean failed) {
+                setPhase(BubbleView.Phase.IDLE);
+                if (failed) signal(RED_WAVE);
+            }
+        });
         handoff = new ReadingHandoff(text -> text);
         preferences.registerOnSharedPreferenceChangeListener(settingsChanged);
         return START_NOT_STICKY;
@@ -191,12 +250,36 @@ public final class BubbleService extends Service {
         }
         layout.width = size;
         layout.height = size;
-        layout.x = margin + Math.round(Math.max(0, width - size - 2 * margin)
-                * preferences.getInt(X, DEFAULT_X) / 100f);
-        layout.y = margin + Math.round(Math.max(0, height - size - 2 * margin)
-                * preferences.getInt(Y, DEFAULT_Y) / 100f);
+        positionMargin = margin;
+        positionRangeX = Math.max(0, width - size - 2 * margin);
+        positionRangeY = Math.max(0, height - size - 2 * margin);
+        if (!dragging) {
+            layout.x = margin + Math.round(positionRangeX * preferences.getInt(X, DEFAULT_X) / 100f);
+            layout.y = margin + Math.round(positionRangeY * preferences.getInt(Y, DEFAULT_Y) / 100f);
+        }
         bubble.setAppearance(preferences.getInt(COLOR, DEFAULT_COLOR),
                 preferences.getInt(OPACITY, DEFAULT_OPACITY) / 100f);
+    }
+
+    private void moveBubble(MotionEvent event) {
+        layout.x = Math.max(positionMargin, Math.min(positionMargin + positionRangeX,
+                dragWindowX + Math.round(event.getRawX() - dragStartX)));
+        layout.y = Math.max(positionMargin, Math.min(positionMargin + positionRangeY,
+                dragWindowY + Math.round(event.getRawY() - dragStartY)));
+        windows.updateViewLayout(bubble, layout);
+    }
+
+    private void finishDrag() {
+        dragging = false;
+        bubble.setDragging(false);
+        SharedPreferences.Editor editor = preferences.edit();
+        if (positionRangeX > 0) {
+            editor.putInt(X, Math.round((layout.x - positionMargin) * 100f / positionRangeX));
+        }
+        if (positionRangeY > 0) {
+            editor.putInt(Y, Math.round((layout.y - positionMargin) * 100f / positionRangeY));
+        }
+        editor.apply();
     }
 
     private void updateBubble() {
@@ -212,6 +295,7 @@ public final class BubbleService extends Service {
 
     private void requestRead(long timestamp) {
         if (awaitingFocus || handoff == null) return;
+        setPhase(BubbleView.Phase.PREPARING);
         tapTimestamp = timestamp;
         maxAgeSeconds = preferences.getInt(AGE, DEFAULT_AGE);
         awaitingFocus = true;
@@ -222,11 +306,28 @@ public final class BubbleService extends Service {
         if (bubble.hasWindowFocus()) readClipboard();
     }
 
+    private void stopReading() {
+        Log.d("VoiceLensSpeech", "Reading interrupted during " + phase);
+        if (awaitingFocus) releaseFocus();
+        speech.cancel();
+        setPhase(BubbleView.Phase.IDLE);
+    }
+
+    private void setPhase(BubbleView.Phase phase) {
+        this.phase = phase;
+        bubble.setPhase(phase);
+        bubble.setContentDescription(switch (phase) {
+            case IDLE -> "朗读剪贴板";
+            case PREPARING -> "正在预读，点按中断";
+            case PLAYING -> "正在朗读，点按中断";
+        });
+    }
+
     private void readClipboard() {
         String playback;
         String apiKey;
         String host;
-        String feedback = null;
+        boolean accepted = false;
         ClipboardManager clipboard = getSystemService(ClipboardManager.class);
         try {
             ClipDescription description = clipboard.getPrimaryClipDescription();
@@ -276,25 +377,18 @@ public final class BubbleService extends Service {
                 signal(RED_WAVE);
                 return;
             }
-            ClipDescription current = clipboard.getPrimaryClipDescription();
-            if (current == null || current.getTimestamp() != description.getTimestamp()) return;
-
-            clipboard.clearPrimaryClip();
-            ClipDescription afterClear = clipboard.getPrimaryClipDescription();
-            if (afterClear != null && afterClear.getTimestamp() == description.getTimestamp()) {
-                feedback = "无法清空当前剪贴板";
-                return;
-            }
+            accepted = true;
         } catch (SecurityException error) {
-            feedback = "系统限制了剪贴板访问";
+            message("系统限制了剪贴板访问");
             return;
         } finally {
             releaseFocus();
-            if (feedback != null) message(feedback);
+            if (!accepted) setPhase(BubbleView.Phase.IDLE);
         }
         try {
-            speech.read(playback, host, apiKey);
+            speech.read(playback, host, apiKey, qwenSettings.voice());
         } catch (RuntimeException error) {
+            setPhase(BubbleView.Phase.IDLE);
             signal(RED_WAVE);
         }
     }
@@ -302,9 +396,13 @@ public final class BubbleService extends Service {
     private void signal(int color) {
         if (bubble == null || !bubble.isAttachedToWindow()) return;
         bubble.showRipple(color);
+        vibrate(40, VibrationEffect.DEFAULT_AMPLITUDE);
+    }
+
+    private void vibrate(int duration, int amplitude) {
         Vibrator vibrator = getSystemService(Vibrator.class);
         if (vibrator != null && vibrator.hasVibrator()) {
-            vibrator.vibrate(VibrationEffect.createOneShot(40, VibrationEffect.DEFAULT_AMPLITUDE),
+            vibrator.vibrate(VibrationEffect.createOneShot(duration, amplitude),
                     new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build());
         }
     }

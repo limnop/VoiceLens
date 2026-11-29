@@ -28,6 +28,7 @@ import android.widget.Toast;
 
 import java.io.IOException;
 import java.security.GeneralSecurityException;
+import java.util.Arrays;
 import java.util.Locale;
 
 import static com.voicelens.BubbleSettings.*;
@@ -43,6 +44,21 @@ public final class MainActivity extends Activity {
     private Button colorPicker;
     private QwenSettings qwenSettings;
     private Button qwenButton;
+    private SeekBar positionX;
+    private SeekBar positionY;
+    private final SharedPreferences.OnSharedPreferenceChangeListener positionChanged = (prefs, key) -> {
+        if (X.equals(key) || Y.equals(key)) refreshPosition();
+    };
+
+    private static final String[] VOICE_NAMES = {
+            "Cherry", "Serena", "Ethan", "Chelsie", "Momo", "Vivian", "Moon", "Kai",
+            "Nofish", "Bella", "Jennifer", "Ryan", "Katerina", "Aiden"
+    };
+    private static final String[] VOICE_LABELS = {
+            "芊悦 · Cherry", "苏瑶 · Serena", "晨煦 · Ethan", "千雪 · Chelsie", "茉兔 · Momo",
+            "十三 · Vivian", "月白 · Moon", "凯 · Kai", "不吃鱼 · Nofish", "萌宝 · Bella",
+            "詹妮弗 · Jennifer", "甜茶 · Ryan", "卡捷琳娜 · Katerina", "艾登 · Aiden"
+    };
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -71,7 +87,7 @@ public final class MainActivity extends Activity {
         TextView title = text("VoiceLens", 34, INK);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         content.addView(title);
-        TextView instructions = text("复制文本后，双击悬浮球开始朗读。", 15, MUTED);
+        TextView instructions = text("复制文本后双击悬浮球，单击可中断预读或朗读。", 15, MUTED);
         addWithGap(content, instructions, 6);
 
         LinearLayout actions = new LinearLayout(this);
@@ -94,6 +110,9 @@ public final class MainActivity extends Activity {
         refreshQwenButton();
         qwenButton.setOnClickListener(view -> configureQwen());
         addWithGap(qwen, qwenButton, 8);
+        Button voiceSettings = button("音色与语音参数", false);
+        voiceSettings.setOnClickListener(view -> configureVoice());
+        addWithGap(qwen, voiceSettings, 6);
 
         LinearLayout appearance = panel(content, "悬浮球外观");
         LinearLayout previewRow = new LinearLayout(this);
@@ -116,13 +135,66 @@ public final class MainActivity extends Activity {
         slider(appearance, "不透明度", OPACITY, DEFAULT_OPACITY, 10, 100, "%");
 
         LinearLayout position = panel(content, "固定位置");
-        addWithGap(position, text("横向从左到右，纵向从上到下。", 13, MUTED), 6);
-        slider(position, "横向", X, DEFAULT_X, 0, 100, "%");
-        slider(position, "纵向", Y, DEFAULT_Y, 0, 100, "%");
+        addWithGap(position, text("也可以长按悬浮球，震动后拖到想要的位置。", 13, MUTED), 6);
+        positionX = slider(position, "横向", X, DEFAULT_X, 0, 100, "%");
+        positionY = slider(position, "纵向", Y, DEFAULT_Y, 0, 100, "%");
 
         LinearLayout clipboard = panel(content, "剪贴板");
         slider(clipboard, "有效时间", AGE, DEFAULT_AGE, 1, 120, " 秒");
-        addWithGap(clipboard, text("符合时限的非空文本交给朗读模块后，系统当前剪贴板会被清空。", 13, MUTED), 4);
+        addWithGap(clipboard, text("双击只会读取有效时间内复制的非空文本。", 13, MUTED), 4);
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        refreshPosition();
+        settings.registerOnSharedPreferenceChangeListener(positionChanged);
+    }
+
+    @Override protected void onStop() {
+        settings.unregisterOnSharedPreferenceChangeListener(positionChanged);
+        super.onStop();
+    }
+
+    private void refreshPosition() {
+        positionX.setProgress(settings.getInt(X, DEFAULT_X));
+        positionY.setProgress(settings.getInt(Y, DEFAULT_Y));
+    }
+
+    private void configureVoice() {
+        LinearLayout body = column();
+        body.setPadding(dp(24), dp(4), dp(24), dp(8));
+        addWithGap(body, text("音色", 15, INK), 0);
+        Button voicePicker = button(voiceLabel(), false);
+        voicePicker.setOnClickListener(view -> {
+            int selected = Arrays.asList(VOICE_NAMES).indexOf(qwenSettings.voice().name());
+            new AlertDialog.Builder(this).setTitle("选择音色")
+                    .setSingleChoiceItems(VOICE_LABELS, selected, (dialog, which) -> {
+                        qwenSettings.setVoice(VOICE_NAMES[which]);
+                        voicePicker.setText(voiceLabel());
+                        dialog.dismiss();
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+        });
+        addWithGap(body, voicePicker, 4);
+        SharedPreferences voice = qwenSettings.preferences();
+        slider(body, voice, "语速", QwenSettings.RATE, QwenSettings.DEFAULT_RATE,
+                QwenSettings.MIN_RATE, QwenSettings.MAX_RATE, "%");
+        slider(body, voice, "音高", QwenSettings.PITCH, QwenSettings.DEFAULT_PITCH,
+                QwenSettings.MIN_RATE, QwenSettings.MAX_RATE, "%");
+        slider(body, voice, "音量", QwenSettings.VOLUME, QwenSettings.DEFAULT_VOLUME, 0, 100, "%");
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(body);
+        new AlertDialog.Builder(this).setTitle("音色与语音参数")
+                .setView(scroll)
+                .setPositiveButton("完成", null)
+                .show();
+    }
+
+    private String voiceLabel() {
+        String name = qwenSettings.voice().name();
+        int index = Arrays.asList(VOICE_NAMES).indexOf(name);
+        return index >= 0 ? VOICE_LABELS[index] : name;
     }
 
     private void refreshQwenButton() {
@@ -204,10 +276,15 @@ public final class MainActivity extends Activity {
         if (request == OVERLAY_PERMISSION && Settings.canDrawOverlays(this)) enableBubble();
     }
 
-    private void slider(LinearLayout parent, String name, String key, int fallback,
-                        int min, int max, String unit) {
+    private SeekBar slider(LinearLayout parent, String name, String key, int fallback,
+                           int min, int max, String unit) {
+        return slider(parent, settings, name, key, fallback, min, max, unit);
+    }
+
+    private SeekBar slider(LinearLayout parent, SharedPreferences preferences, String name, String key,
+                           int fallback, int min, int max, String unit) {
         TextView label = text("", 15, INK);
-        int current = settings.getInt(key, fallback);
+        int current = preferences.getInt(key, fallback);
         label.setText(name + " · " + current + unit);
         addWithGap(parent, label, 12);
 
@@ -222,14 +299,15 @@ public final class MainActivity extends Activity {
                 int value = progress + min;
                 label.setText(name + " · " + value + unit);
                 if (fromUser) {
-                    settings.edit().putInt(key, value).apply();
-                    refreshPreview();
+                    preferences.edit().putInt(key, value).apply();
+                    if (SIZE.equals(key) || OPACITY.equals(key)) refreshPreview();
                 }
             }
 
             @Override public void onStartTrackingTouch(SeekBar bar) {}
             @Override public void onStopTrackingTouch(SeekBar bar) {}
         });
+        return control;
     }
 
     private void refreshPreview() {
