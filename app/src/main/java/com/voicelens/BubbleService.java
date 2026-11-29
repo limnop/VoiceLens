@@ -60,6 +60,8 @@ public final class BubbleService extends Service {
     };
     private final SharedPreferences.OnSharedPreferenceChangeListener settingsChanged =
             (preferences, key) -> updateBubble();
+    private final SharedPreferences.OnSharedPreferenceChangeListener appRulesChanged =
+            (preferences, key) -> refreshAppRules();
     private WindowManager windows;
     private WindowManager.LayoutParams layout;
     private BubbleView bubble;
@@ -68,7 +70,9 @@ public final class BubbleService extends Service {
     private QwenSettings qwenSettings;
     private ReadingHandoff handoff;
     private BubbleView.Phase phase = BubbleView.Phase.IDLE;
-    private boolean gestureCanStart;
+    private AppRules appRules;
+    private AppRules.Target gestureTarget;
+    private boolean gestureBeganDuringReading;
     private boolean dragging;
     private float dragStartX;
     private float dragStartY;
@@ -77,7 +81,7 @@ public final class BubbleService extends Service {
     private int positionMargin;
     private int positionRangeX;
     private int positionRangeY;
-    private long doubleTapTimestamp;
+    private long gestureTimestamp;
     private long tapTimestamp;
     private int maxAgeSeconds;
     private boolean awaitingFocus;
@@ -102,6 +106,7 @@ public final class BubbleService extends Service {
         }
 
         preferences = preferences(this);
+        appRules = new AppRules(this);
         Context overlayContext = this;
         if (Build.VERSION.SDK_INT >= 30) {
             Display display = getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
@@ -128,7 +133,11 @@ public final class BubbleService extends Service {
         setPhase(BubbleView.Phase.IDLE);
         bubble.setOnClickListener(view -> {
             if (phase == BubbleView.Phase.IDLE) {
-                requestRead(doubleTapTimestamp == 0 ? System.currentTimeMillis() : doubleTapTimestamp);
+                if (gestureTimestamp != 0) {
+                    requestRead(gestureTimestamp);
+                } else if (appRules.currentTarget().mode() != AppRules.Mode.BLOCK) {
+                    requestRead(System.currentTimeMillis());
+                }
             } else {
                 stopReading();
             }
@@ -136,21 +145,23 @@ public final class BubbleService extends Service {
         GestureDetector taps = new GestureDetector(overlayContext,
                 new GestureDetector.SimpleOnGestureListener() {
                     @Override public boolean onDown(MotionEvent event) {
-                        gestureCanStart = phase == BubbleView.Phase.IDLE;
+                        gestureBeganDuringReading = phase != BubbleView.Phase.IDLE;
+                        gestureTarget = gestureBeganDuringReading ? null : appRules.currentTarget();
                         return true;
                     }
 
                     @Override public boolean onSingleTapUp(MotionEvent event) {
-                        if (!gestureCanStart && phase != BubbleView.Phase.IDLE) bubble.performClick();
+                        if (gestureBeganDuringReading && phase != BubbleView.Phase.IDLE) {
+                            bubble.performClick();
+                        } else {
+                            triggerGesture(event, AppRules.Mode.SINGLE);
+                        }
                         return true;
                     }
 
                     @Override public boolean onDoubleTapEvent(MotionEvent event) {
-                        if (gestureCanStart && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                            doubleTapTimestamp = System.currentTimeMillis()
-                                    - (SystemClock.uptimeMillis() - event.getEventTime());
-                            bubble.performClick();
-                            doubleTapTimestamp = 0;
+                        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                            triggerGesture(event, AppRules.Mode.DOUBLE);
                         }
                         return true;
                     }
@@ -208,7 +219,20 @@ public final class BubbleService extends Service {
         });
         handoff = new ReadingHandoff(text -> text);
         preferences.registerOnSharedPreferenceChangeListener(settingsChanged);
+        appRules.preferences().registerOnSharedPreferenceChangeListener(appRulesChanged);
         return START_NOT_STICKY;
+    }
+
+    private void triggerGesture(MotionEvent event, AppRules.Mode mode) {
+        if (phase != BubbleView.Phase.IDLE || gestureTarget == null || gestureTarget.mode() != mode
+                || !gestureTarget.equals(appRules.currentTarget())) return;
+        gestureTimestamp = System.currentTimeMillis() - (SystemClock.uptimeMillis() - event.getEventTime());
+        bubble.performClick();
+        gestureTimestamp = 0;
+    }
+
+    private void refreshAppRules() {
+        appRules.refresh();
     }
 
     private Notification notification() {
@@ -223,7 +247,7 @@ public final class BubbleService extends Service {
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_voice)
                 .setContentTitle("VoiceLens")
-                .setContentText("双击悬浮球朗读刚复制的文本")
+                .setContentText("按应用规则触发剪贴板朗读")
                 .setContentIntent(open)
                 .addAction(new Notification.Action.Builder(null, "关闭悬浮球", stop).build())
                 .setOngoing(true)
@@ -429,6 +453,7 @@ public final class BubbleService extends Service {
     @Override public void onDestroy() {
         main.removeCallbacksAndMessages(null);
         if (preferences != null) preferences.unregisterOnSharedPreferenceChangeListener(settingsChanged);
+        if (appRules != null) appRules.preferences().unregisterOnSharedPreferenceChangeListener(appRulesChanged);
         if (bubble != null) windows.removeViewImmediate(bubble);
         if (speech != null) speech.close();
         if (toast != null) toast.cancel();

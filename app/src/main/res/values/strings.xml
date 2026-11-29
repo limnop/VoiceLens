@@ -1,0 +1,4 @@
+<resources>
+    <string name="foreground_app_label">VoiceLens 前台应用识别</string>
+    <string name="foreground_app_description">根据当前获得焦点的应用执行单击、双击或禁止朗读规则。VoiceLens 只使用窗口的应用包名来匹配规则。</string>
+</resources>

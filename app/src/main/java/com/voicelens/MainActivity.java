@@ -87,7 +87,7 @@ public final class MainActivity extends Activity {
         TextView title = text("VoiceLens", 34, INK);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         content.addView(title);
-        TextView instructions = text("复制文本后双击悬浮球，单击可中断预读或朗读。", 15, MUTED);
+        TextView instructions = text("复制文本后默认双击悬浮球，单击可中断预读或朗读。", 15, MUTED);
         addWithGap(content, instructions, 6);
 
         LinearLayout actions = new LinearLayout(this);
@@ -113,6 +113,10 @@ public final class MainActivity extends Activity {
         Button voiceSettings = button("音色与语音参数", false);
         voiceSettings.setOnClickListener(view -> configureVoice());
         addWithGap(qwen, voiceSettings, 6);
+
+        Button appRules = button("按应用设置朗读", false);
+        appRules.setOnClickListener(view -> startActivity(new Intent(this, AppRulesActivity.class)));
+        addWithGap(content, appRules, 14);
 
         LinearLayout appearance = panel(content, "悬浮球外观");
         LinearLayout previewRow = new LinearLayout(this);
@@ -141,7 +145,7 @@ public final class MainActivity extends Activity {
 
         LinearLayout clipboard = panel(content, "剪贴板");
         slider(clipboard, "有效时间", AGE, DEFAULT_AGE, 1, 120, " 秒");
-        addWithGap(clipboard, text("双击只会读取有效时间内复制的非空文本。", 13, MUTED), 4);
+        addWithGap(clipboard, text("触发朗读时，只读取有效时间内复制的非空文本。", 13, MUTED), 4);
     }
 
     @Override protected void onStart() {
