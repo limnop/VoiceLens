@@ -1,14 +1,17 @@
 package com.voicelens;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.text.InputFilter;
@@ -23,6 +26,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -44,6 +48,8 @@ public final class MainActivity extends Activity {
     private Button colorPicker;
     private QwenSettings qwenSettings;
     private Button qwenButton;
+    private BalancePanel balancePanel;
+    private RuntimePanel runtimePanel;
     private SeekBar positionX;
     private SeekBar positionY;
     private final SharedPreferences.OnSharedPreferenceChangeListener positionChanged = (prefs, key) -> {
@@ -87,7 +93,7 @@ public final class MainActivity extends Activity {
         TextView title = text("VoiceLens", 34, INK);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         content.addView(title);
-        TextView instructions = text("复制文本后默认双击悬浮球，单击可中断预读或朗读。", 15, MUTED);
+        TextView instructions = text("默认双击悬浮球朗读剪贴板，单击中断。可按应用分别设置单击、双击和三击。", 15, MUTED);
         addWithGap(content, instructions, 6);
 
         LinearLayout actions = new LinearLayout(this);
@@ -114,9 +120,28 @@ public final class MainActivity extends Activity {
         voiceSettings.setOnClickListener(view -> configureVoice());
         addWithGap(qwen, voiceSettings, 6);
 
-        Button appRules = button("按应用设置朗读", false);
+        LinearLayout headphonePanel = panel(content, "耳机保护");
+        SharedPreferences runtime = RuntimePreferences.get(this);
+        Switch headphonesOnly = new Switch(this);
+        headphonesOnly.setText("防社死模式");
+        headphonesOnly.setChecked(runtime.getBoolean(RuntimePreferences.HEADPHONES_ONLY, false));
+        addWithGap(headphonePanel, headphonesOnly, 6);
+        headphonesOnly.setOnCheckedChangeListener((button, enabled) -> {
+            runtime.edit().putBoolean(RuntimePreferences.HEADPHONES_ONLY, enabled).apply();
+            if (enabled && Build.VERSION.SDK_INT >= 31 && checkSelfPermission(
+                    Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, 42);
+            }
+        });
+        addWithGap(headphonePanel, text("开启后仅通过已识别的耳机朗读。识别传统蓝牙耳机需授权附近设备。"
+                + "耳机断开时会停止朗读和监听。", 13, MUTED), 4);
+
+        balancePanel = new BalancePanel(this, panel(content, "阿里云现金余额"));
+
+        Button appRules = button("应用操作集", false);
         appRules.setOnClickListener(view -> startActivity(new Intent(this, AppRulesActivity.class)));
         addWithGap(content, appRules, 14);
+        runtimePanel = new RuntimePanel(this, panel(content, "后台与 Shizuku"));
 
         LinearLayout appearance = panel(content, "悬浮球外观");
         LinearLayout previewRow = new LinearLayout(this);
@@ -151,11 +176,15 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         refreshPosition();
+        balancePanel.start();
+        runtimePanel.start();
         settings.registerOnSharedPreferenceChangeListener(positionChanged);
     }
 
     @Override protected void onStop() {
         settings.unregisterOnSharedPreferenceChangeListener(positionChanged);
+        balancePanel.stop();
+        runtimePanel.stop();
         super.onStop();
     }
 
@@ -303,7 +332,10 @@ public final class MainActivity extends Activity {
                 int value = progress + min;
                 label.setText(name + " · " + value + unit);
                 if (fromUser) {
-                    preferences.edit().putInt(key, value).apply();
+                    SharedPreferences.Editor editor = preferences.edit().putInt(key, value);
+                    if (X.equals(key)) editor.remove(PRECISE_X);
+                    if (Y.equals(key)) editor.remove(PRECISE_Y);
+                    editor.apply();
                     if (SIZE.equals(key) || OPACITY.equals(key)) refreshPreview();
                 }
             }

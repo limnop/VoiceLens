@@ -10,6 +10,8 @@ final class BubbleSettings {
     static final String OPACITY = "opacity";
     static final String X = "x";
     static final String Y = "y";
+    static final String PRECISE_X = "precise_x";
+    static final String PRECISE_Y = "precise_y";
     static final String AGE = "age";
     static final String COLOR = "color";
     static final int DEFAULT_SIZE = 44;
@@ -21,6 +23,16 @@ final class BubbleSettings {
 
     static SharedPreferences preferences(Context context) {
         return context.getSharedPreferences("bubble_settings", Context.MODE_PRIVATE);
+    }
+
+    static float position(SharedPreferences preferences, String key, String preciseKey, int fallback) {
+        return preferences.getFloat(preciseKey, preferences.getInt(key, fallback) / 100f);
+    }
+
+    static void saveDraggedPosition(SharedPreferences.Editor editor, String key, String preciseKey,
+                                    int offset, int range) {
+        float position = (float) offset / range;
+        editor.putFloat(preciseKey, position).putInt(key, Math.round(position * 100));
     }
 
     static GradientDrawable circle(int color) {

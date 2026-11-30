@@ -10,7 +10,7 @@ import android.view.View;
 import android.view.animation.LinearInterpolator;
 
 class BubbleView extends View {
-    enum Phase { IDLE, PREPARING, PLAYING }
+    enum Phase { IDLE, PREPARING, PLAYING, WAIT_NEXT, LISTENING, PAUSED }
     private static final long RIPPLE_DURATION_MS = 1000;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final ValueAnimator ripple = ValueAnimator.ofFloat(0f, 1f);
@@ -18,6 +18,7 @@ class BubbleView extends View {
     private int waveColor;
     private float opacity;
     private float progress = 1f;
+    private long headphonesAlertUntil;
     private Phase phase = Phase.IDLE;
     private boolean dragging;
 
@@ -53,6 +54,13 @@ class BubbleView extends View {
         ripple.start();
     }
 
+    void showHeadphonesOffline(int color) {
+        headphonesAlertUntil = SystemClock.uptimeMillis() + RIPPLE_DURATION_MS;
+        showRipple(color);
+        invalidate();
+        postInvalidateDelayed(RIPPLE_DURATION_MS);
+    }
+
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         float x = getWidth() / 2f;
@@ -80,30 +88,78 @@ class BubbleView extends View {
         }
         if (phase != Phase.IDLE) {
             drawActivity(canvas, x, y, radius);
-            if (ValueAnimator.areAnimatorsEnabled()) postInvalidateOnAnimation();
+            if (phase != Phase.PAUSED && ValueAnimator.areAnimatorsEnabled()) postInvalidateOnAnimation();
         }
 
-        if (progress >= 1f) return;
-        paint.setStrokeWidth(Math.max(1f, radius * 0.095f));
-        paint.setColor(neutral ? Color.WHITE : waveColor);
-        for (int ring = 0; ring < 3; ring++) {
-            float travel = (progress - ring * 0.16f) / 0.68f;
-            if (travel <= 0f || travel >= 1f) continue;
-            float fade = (float) Math.sin(Math.PI * travel);
-            paint.setAlpha(Math.round((neutral ? 140 : 255) * fade));
-            canvas.drawCircle(x, y, radius * (0.04f + 0.92f * travel), paint);
+        if (progress < 1f) {
+            paint.setStrokeWidth(Math.max(1f, radius * 0.095f));
+            paint.setColor(neutral ? Color.WHITE : waveColor);
+            for (int ring = 0; ring < 3; ring++) {
+                float travel = (progress - ring * 0.16f) / 0.68f;
+                if (travel <= 0f || travel >= 1f) continue;
+                float fade = (float) Math.sin(Math.PI * travel);
+                paint.setAlpha(Math.round((neutral ? 140 : 255) * fade));
+                canvas.drawCircle(x, y, radius * (0.04f + 0.92f * travel), paint);
+            }
         }
+        if (SystemClock.uptimeMillis() < headphonesAlertUntil) drawHeadphonesOffline(canvas, x, y, radius);
+    }
+
+    private void drawHeadphonesOffline(Canvas canvas, float x, float y, float radius) {
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0xFF281719);
+        canvas.drawCircle(x, y, radius * 0.66f, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeWidth(radius * 0.10f);
+        paint.setColor(0xFFFFBCBD);
+        float arc = radius * 0.34f;
+        canvas.drawArc(x - arc, y - arc, x + arc, y + arc, 180f, 180f, false, paint);
+        canvas.drawLine(x - arc, y, x - arc, y + radius * 0.24f, paint);
+        canvas.drawLine(x + arc, y, x + arc, y + radius * 0.24f, paint);
+        float slash = radius * 0.40f;
+        paint.setStrokeWidth(radius * 0.19f);
+        paint.setColor(0xFF281719);
+        canvas.drawLine(x - slash, y - slash, x + slash, y + slash, paint);
+        paint.setStrokeWidth(radius * 0.09f);
+        paint.setColor(0xFFFFBCBD);
+        canvas.drawLine(x - slash, y - slash, x + slash, y + slash, paint);
+        paint.setStrokeCap(Paint.Cap.BUTT);
     }
 
     private void drawActivity(Canvas canvas, float x, float y, float radius) {
         long time = ValueAnimator.areAnimatorsEnabled() ? SystemClock.uptimeMillis() : 0;
         paint.setColor(0xEECBF8E7);
         paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStyle(Paint.Style.STROKE);
         if (phase == Phase.PREPARING) {
             paint.setStrokeWidth(radius * 0.09f);
             float arc = radius * 0.68f;
             canvas.drawArc(x - arc, y - arc, x + arc, y + arc,
                     time % 1000 * 0.36f - 90f, 112f, false, paint);
+        } else if (phase == Phase.WAIT_NEXT) {
+            double beat = 2 * Math.PI * (time % 1800) / 1800;
+            float pulse = (float) (1 - Math.cos(beat)) / 2;
+            paint.setStrokeWidth(radius * 0.075f);
+            paint.setAlpha(Math.round(200 - 120 * pulse));
+            canvas.drawCircle(x, y, radius * (0.28f + 0.36f * pulse), paint);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setAlpha(225);
+            canvas.drawCircle(x, y, radius * 0.14f, paint);
+        } else if (phase == Phase.LISTENING) {
+            float orbit = radius * 0.54f;
+            float rotation = time % 2000 * 0.18f;
+            paint.setStrokeWidth(radius * 0.09f);
+            canvas.drawArc(x - orbit, y - orbit, x + orbit, y + orbit,
+                    rotation, 95f, false, paint);
+            canvas.drawArc(x - orbit, y - orbit, x + orbit, y + orbit,
+                    rotation + 180f, 95f, false, paint);
+        } else if (phase == Phase.PAUSED) {
+            paint.setStrokeWidth(radius * 0.10f);
+            float offset = radius * 0.16f;
+            float height = radius * 0.27f;
+            canvas.drawLine(x - offset, y - height, x - offset, y + height, paint);
+            canvas.drawLine(x + offset, y - height, x + offset, y + height, paint);
         } else {
             paint.setStrokeWidth(radius * 0.10f);
             for (int bar = -1; bar <= 1; bar++) {
@@ -113,6 +169,7 @@ class BubbleView extends View {
                 canvas.drawLine(barX, y - halfHeight, barX, y + halfHeight, paint);
             }
         }
+        paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeCap(Paint.Cap.BUTT);
     }
 

@@ -1,7 +1,8 @@
 package com.voicelens;
 
-import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
+import android.media.AudioRouting;
 import android.media.AudioTrack;
 import android.os.Build;
 import android.os.Handler;
@@ -14,6 +15,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -27,6 +31,8 @@ import okio.ByteString;
 final class QwenSpeech implements AutoCloseable {
     interface Listener {
         void onPlaying();
+        void onHeadphoneRoute(Set<Integer> devices);
+        void onHeadphonesLost();
         void onFinished(boolean failed);
     }
 
@@ -37,6 +43,7 @@ final class QwenSpeech implements AutoCloseable {
     private static final long DRAIN_TIMEOUT_MS = 4_000;
     private static final int PCM_FRAME_BYTES = 2;
     private static final int START_BUFFER_FRAMES = SAMPLE_RATE * 160 / 1000;
+    private static final long ROUTE_TIMEOUT_MS = 350;
     private static final int TAIL_PADDING_FRAMES = SAMPLE_RATE * 600 / 1000;
 
     private final OkHttpClient client = new OkHttpClient.Builder()
@@ -48,19 +55,22 @@ final class QwenSpeech implements AutoCloseable {
             .build();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Listener listener;
+    private final HeadphoneOutput output;
     private Job current;
 
-    QwenSpeech(Listener listener) {
+    QwenSpeech(HeadphoneOutput output, Listener listener) {
+        this.output = output;
         this.listener = listener;
     }
 
-    void read(String text, String host, String key, QwenSettings.Voice voice) {
+    void read(String text, String host, String key, QwenSettings.Voice voice,
+              Set<Integer> expectedHeadphones, boolean strict) {
         cancel();
         Request request = new Request.Builder()
                 .url("wss://" + host + "/api-ws/v1/realtime?model=" + MODEL)
                 .header("Authorization", "Bearer " + key)
                 .build();
-        Job job = new Job(text, request, voice);
+        Job job = new Job(text, request, voice, expectedHeadphones, strict);
         current = job;
         try {
             job.connectNext();
@@ -90,6 +100,10 @@ final class QwenSpeech implements AutoCloseable {
         private final Request request;
         private final QwenSettings.Voice voice;
         private final SpeechSegments segments;
+        private final Set<Integer> expectedHeadphones;
+        private final boolean strict;
+        private final Object trackLock = new Object();
+        private final AudioRouting.OnRoutingChangedListener routeChanged = this::onRoutingChanged;
         private final Runnable timeout = () -> {
             if (current == this) {
                 Log.w(TAG, "Speech stream timed out");
@@ -99,19 +113,23 @@ final class QwenSpeech implements AutoCloseable {
         };
         private volatile WebSocket socket;
         private volatile boolean cancelled;
-        // Serialized by the job monitor. The main thread can cancel a socket without waiting for audio.
+        // PCM writes and sleeps must never hold the lock long enough to delay cancellation.
         private AudioTrack track;
+        private Set<Integer> routedHeadphones = Collections.emptySet();
         private long framesWritten;
         private long framesAtCommit;
+        private int primingFrames;
         private boolean playing;
         private String segment;
         private int completedSegments;
         private Phase phase;
         private boolean finished;
 
-        Job(String text, Request request, QwenSettings.Voice voice) {
+        Job(String text, Request request, QwenSettings.Voice voice, Set<Integer> expectedHeadphones, boolean strict) {
             this.request = request;
             this.voice = voice;
+            this.expectedHeadphones = expectedHeadphones;
+            this.strict = strict;
             segments = new SpeechSegments(text, voice.rate());
         }
 
@@ -140,7 +158,10 @@ final class QwenSpeech implements AutoCloseable {
         }
 
         void cancel() {
-            cancelled = true;
+            synchronized (trackLock) {
+                cancelled = true;
+                releaseTrack(true);
+            }
             main.removeCallbacks(timeout);
             WebSocket activeSocket = socket;
             if (activeSocket != null) activeSocket.cancel();
@@ -233,28 +254,24 @@ final class QwenSpeech implements AutoCloseable {
         private void play(byte[] audio) throws IOException {
             if (audio.length == 0 || cancelled) return;
             if (audio.length % PCM_FRAME_BYTES != 0) throw new IOException("Incomplete PCM frame");
-            if (track == null) {
-                int channels = AudioFormat.CHANNEL_OUT_MONO;
-                int format = AudioFormat.ENCODING_PCM_16BIT;
-                int buffer = AudioTrack.getMinBufferSize(SAMPLE_RATE, channels, format);
-                if (buffer <= 0) throw new IOException("PCM output unavailable");
-                track = new AudioTrack.Builder()
-                        .setAudioAttributes(new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                        .setAudioFormat(new AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
-                                .setChannelMask(channels).setEncoding(format).build())
-                        .setBufferSizeInBytes(Math.max(buffer, SAMPLE_RATE / 2 * PCM_FRAME_BYTES))
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .build();
-                if (Build.VERSION.SDK_INT >= 31) {
-                    track.setStartThresholdInFrames(START_BUFFER_FRAMES);
-                }
-            }
+            if (!ensureTrack()) return;
             int offset = 0;
             long stalledSince = SystemClock.elapsedRealtime();
             while (offset < audio.length && !cancelled) {
-                int written = track.write(audio, offset, audio.length - offset, AudioTrack.WRITE_NON_BLOCKING);
+                int written;
+                synchronized (trackLock) {
+                    if (cancelled) return;
+                    written = track.write(audio, offset, audio.length - offset, AudioTrack.WRITE_NON_BLOCKING);
+                    if (written > 0) {
+                        offset += written;
+                        framesWritten += written / PCM_FRAME_BYTES;
+                        if (!playing && framesWritten >= START_BUFFER_FRAMES) {
+                            track.play();
+                            publishHeadphoneRoute(output.headphoneIds(output.routed(track), strict, true));
+                            notifyPlaying();
+                        }
+                    }
+                }
                 if (written < 0) throw new IOException("PCM output failed");
                 if (written == 0) {
                     if (SystemClock.elapsedRealtime() - stalledSince >= DRAIN_TIMEOUT_MS) {
@@ -262,25 +279,123 @@ final class QwenSpeech implements AutoCloseable {
                     }
                     SystemClock.sleep(10);
                 } else {
-                    offset += written;
-                    framesWritten += written / PCM_FRAME_BYTES;
-                    if (!playing && framesWritten >= START_BUFFER_FRAMES && !cancelled) {
-                        track.play();
-                        playing = true;
-                        main.post(() -> {
-                            if (current == this) listener.onPlaying();
-                        });
-                    }
                     stalledSince = SystemClock.elapsedRealtime();
                 }
             }
+        }
+
+        private boolean ensureTrack() throws IOException {
+            synchronized (trackLock) {
+                if (cancelled) return false;
+                if (track != null) return true;
+            }
+
+            int channels = AudioFormat.CHANNEL_OUT_MONO;
+            int format = AudioFormat.ENCODING_PCM_16BIT;
+            int buffer = AudioTrack.getMinBufferSize(SAMPLE_RATE, channels, format);
+            if (buffer <= 0) throw new IOException("PCM output unavailable");
+            AudioTrack created = new AudioTrack.Builder()
+                    .setAudioAttributes(HeadphoneOutput.SPEECH)
+                    .setAudioFormat(new AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
+                            .setChannelMask(channels).setEncoding(format).build())
+                    .setBufferSizeInBytes(Math.max(buffer, SAMPLE_RATE / 2 * PCM_FRAME_BYTES))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+            synchronized (trackLock) {
+                if (cancelled) {
+                    created.release();
+                    return false;
+                }
+                track = created;
+                if (Build.VERSION.SDK_INT >= 31) track.setStartThresholdInFrames(START_BUFFER_FRAMES);
+                track.addOnRoutingChangedListener(routeChanged, main);
+                if (expectedHeadphones.isEmpty()) return true;
+
+                // Android only reports the actual route once the track is running. Prime with silence.
+                byte[] silence = new byte[START_BUFFER_FRAMES * PCM_FRAME_BYTES];
+                int written = track.write(silence, 0, silence.length, AudioTrack.WRITE_NON_BLOCKING);
+                if (written != silence.length) throw new IOException("Could not prime PCM output");
+                primingFrames = START_BUFFER_FRAMES;
+                track.play();
+            }
+            long deadline = SystemClock.elapsedRealtime() + ROUTE_TIMEOUT_MS;
+            while (!cancelled) {
+                synchronized (trackLock) {
+                    if (cancelled) return false;
+                    List<AudioDeviceInfo> devices = output.routed(track);
+                    if (!devices.isEmpty()) {
+                        Set<Integer> headphones = output.headphoneIds(devices, strict, true);
+                        if (!headphones.isEmpty() && expectedHeadphones.containsAll(headphones)) {
+                            publishHeadphoneRoute(headphones);
+                            notifyPlaying();
+                            return true;
+                        }
+                        break;
+                    }
+                }
+                if (SystemClock.elapsedRealtime() >= deadline) break;
+                SystemClock.sleep(10);
+            }
+            abortForHeadphones();
+            return false;
+        }
+
+        private void onRoutingChanged(AudioRouting route) {
+            synchronized (trackLock) {
+                if (cancelled || track != route || !playing) return;
+                Set<Integer> headphones = output.headphoneIds(output.routed(track), strict, true);
+                if (headphones.containsAll(routedHeadphones)) {
+                    publishHeadphoneRoute(headphones);
+                    return;
+                }
+            }
+            abortForHeadphones();
+        }
+
+        private void publishHeadphoneRoute(Set<Integer> headphones) {
+            if (routedHeadphones.equals(headphones)) return;
+            routedHeadphones = headphones;
+            main.post(() -> {
+                if (current == this && !cancelled) listener.onHeadphoneRoute(headphones);
+            });
+        }
+
+        private void notifyPlaying() {
+            playing = true;
+            main.post(() -> {
+                if (current == this && !cancelled) listener.onPlaying();
+            });
+        }
+
+        private void abortForHeadphones() {
+            cancel();
+            main.post(() -> {
+                if (current != this) return;
+                current = null;
+                listener.onHeadphonesLost();
+            });
+        }
+
+        private void releaseTrack(boolean discard) {
+            if (track == null) return;
+            track.removeOnRoutingChangedListener(routeChanged);
+            if (discard) {
+                if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.pause();
+                track.flush();
+            }
+            track.release();
+            track = null;
         }
 
         private void drainPlayback() throws IOException {
             // Let the audio mixer continue past the last speech sample before releasing the track.
             play(new byte[TAIL_PADDING_FRAMES * PCM_FRAME_BYTES]);
             long deadline = SystemClock.elapsedRealtime() + DRAIN_TIMEOUT_MS;
-            while (!cancelled && Integer.toUnsignedLong(track.getPlaybackHeadPosition()) < framesWritten) {
+            while (!cancelled) {
+                synchronized (trackLock) {
+                    if (cancelled || Integer.toUnsignedLong(track.getPlaybackHeadPosition())
+                            >= framesWritten + primingFrames) return;
+                }
                 if (SystemClock.elapsedRealtime() >= deadline) throw new IOException("PCM output stalled");
                 SystemClock.sleep(10);
             }
@@ -290,16 +405,15 @@ final class QwenSpeech implements AutoCloseable {
             if (finished) return;
             finished = true;
             main.removeCallbacks(timeout);
-            if (track != null) {
-                track.release();
-                track = null;
+            synchronized (trackLock) {
+                releaseTrack(failed);
             }
             if (!cancelled) {
                 Log.d(TAG, "Speech " + (failed ? "failed" : "finished")
                         + " after " + completedSegments + " segments");
             }
             main.post(() -> {
-                if (current != this) return;
+                if (current != this || cancelled) return;
                 current = null;
                 listener.onFinished(failed);
             });
