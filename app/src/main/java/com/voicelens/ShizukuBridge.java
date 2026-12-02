@@ -127,14 +127,18 @@ final class ShizukuBridge {
     }
 
     void isChatGptFocused(Consumer<Boolean> callback) {
+        checkChatGptFocus(focused -> callback.accept(Boolean.TRUE.equals(focused)));
+    }
+
+    // A null result means focus could not be checked.
+    void checkChatGptFocus(Consumer<Boolean> callback) {
         if (!power.isInteractive() || keyguard.isKeyguardLocked()) {
-            callback.accept(false);
+            callback.accept(null);
             return;
         }
         long queuedAt = SystemClock.elapsedRealtime();
-        call(remote -> SystemClock.elapsedRealtime() - queuedAt <= 750 && remote.isChatGptFocused(),
-                focused -> callback.accept(Boolean.TRUE.equals(focused)
-                        && power.isInteractive() && !keyguard.isKeyguardLocked()));
+        call(remote -> SystemClock.elapsedRealtime() - queuedAt <= 750 ? remote.isChatGptFocused() : null,
+                focused -> callback.accept(power.isInteractive() && !keyguard.isKeyguardLocked() ? focused : null));
     }
 
     void setBatteryExemption(boolean enabled, Consumer<Boolean> callback) {

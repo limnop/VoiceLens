@@ -111,7 +111,7 @@ public final class BubbleService extends Service {
 
     private static final class Tap {
         final ChatGptOperations.Bindings bindings;
-        boolean startedInChatGpt;
+        Boolean startedInChatGpt;
         int count;
         long lastUp;
         boolean awaitingUp;
@@ -119,6 +119,11 @@ public final class BubbleService extends Service {
 
         Tap(ChatGptOperations.Bindings bindings) {
             this.bindings = bindings;
+        }
+
+        boolean hasBindingAfterUp() {
+            return (count < 2 && !Boolean.TRUE.equals(startedInChatGpt))
+                    || (!Boolean.FALSE.equals(startedInChatGpt) && bindings.hasBindingAfter(count));
         }
     }
 
@@ -238,7 +243,7 @@ public final class BubbleService extends Service {
                                 || event.getEventTime() - gestureTap.lastUp > ViewConfiguration.getDoubleTapTimeout()) {
                             Tap tap = new Tap(chatGptOperations.bindings());
                             gestureTap = tap;
-                            ShizukuBridge.get(BubbleService.this).isChatGptFocused(
+                            ShizukuBridge.get(BubbleService.this).checkChatGptFocus(
                                     focused -> tap.startedInChatGpt = focused);
                         }
                         gestureTap.awaitingUp = true;
@@ -251,7 +256,7 @@ public final class BubbleService extends Service {
                         tap.awaitingUp = false;
                         tap.count++;
                         tap.lastUp = event.getEventTime();
-                        if (!tap.bindings.hasBindingAfter(tap.count)) {
+                        if (!tap.hasBindingAfterUp()) {
                             commitTap();
                         } else {
                             main.postAtTime(commitTap, tap.lastUp + ViewConfiguration.getDoubleTapTimeout());
@@ -358,15 +363,20 @@ public final class BubbleService extends Service {
         if (tap == null || tap.committed || tap.awaitingUp) return;
         tap.committed = true;
         ChatGptOperations.Action action = tap.bindings.action(tap.count);
-        if (action == ChatGptOperations.Action.NONE) {
+        if (tap.count != 2 && action == ChatGptOperations.Action.NONE) {
             clearTap();
             return;
         }
-        ShizukuBridge.get(this).isChatGptFocused(focused -> {
+        ShizukuBridge.get(this).checkChatGptFocus(focused -> {
             if (gestureTap != tap || !bubble.isAttachedToWindow()) return;
             clearTap();
-            if (focused && tap.startedInChatGpt && SystemClock.uptimeMillis() - tap.lastUp <= 1500) {
+            if (focused == null || !focused.equals(tap.startedInChatGpt)
+                    || SystemClock.uptimeMillis() - tap.lastUp > 1500) return;
+            if (focused) {
                 runAction(action);
+            } else if (tap.count == 2) {
+                if (phase != BubbleView.Phase.IDLE) stopReading();
+                signal(Color.TRANSPARENT);
             }
         });
     }
