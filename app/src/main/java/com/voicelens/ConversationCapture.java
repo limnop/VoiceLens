@@ -14,7 +14,6 @@ import java.util.concurrent.ScheduledFuture;
 final class ConversationCapture implements AutoCloseable {
     final long token;
     ScheduledFuture<?> expiry;
-    private final String packageName;
     private final ConversationSource source = new ConversationSource();
     private final HandlerThread thread = new HandlerThread("VoiceLensConversation");
     private UiAutomation automation;
@@ -23,9 +22,8 @@ final class ConversationCapture implements AutoCloseable {
     private Method legacyClient;
     private int legacyConnectionId;
 
-    ConversationCapture(long token, String packageName) {
+    ConversationCapture(long token) {
         this.token = token;
-        this.packageName = packageName;
     }
 
     void connect() throws ReflectiveOperationException {
@@ -66,7 +64,7 @@ final class ConversationCapture implements AutoCloseable {
         try {
             CharSequence owner = root.getPackageName();
             if (owner == null) return ConversationFrame.RETRY;
-            if (!packageName.contentEquals(owner)) return ConversationFrame.LEFT;
+            if (!ConversationSource.CHATGPT_PACKAGE.contentEquals(owner)) return ConversationFrame.LEFT;
             return ConversationFrame.encode(source.read(root));
         } finally {
             root.recycle();

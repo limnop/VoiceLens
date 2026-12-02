@@ -19,10 +19,10 @@ public final class VoiceLensShell extends IVoiceLensShell.Stub {
         System.exit(0);
     }
 
-    @Override public String focusedPackage() {
+    @Override public boolean isChatGptFocused() {
         boolean legacy = Build.VERSION.SDK_INT < 29;
         String dump = run("/system/bin/dumpsys", "-t", "1", "window", legacy ? "windows" : "displays");
-        return dump == null ? null : WindowFocus.packageName(dump, legacy);
+        return dump != null && WindowFocus.isChatGptFocused(dump, legacy);
     }
 
     @Override public boolean setBatteryExemption(boolean enabled) {
@@ -30,11 +30,10 @@ public final class VoiceLensShell extends IVoiceLensShell.Stub {
                 enabled ? "+com.voicelens" : "-com.voicelens") != null;
     }
 
-    @Override public synchronized String openConversation(long token, String packageName) {
-        if (!ConversationSource.supports(packageName)) return ConversationFrame.FAILED;
+    @Override public synchronized String openConversation(long token) {
         if (conversation != null) closeConversation(conversation.token);
-        if (!packageName.equals(focusedPackage())) return ConversationFrame.LEFT;
-        ConversationCapture capture = new ConversationCapture(token, packageName);
+        if (!isChatGptFocused()) return ConversationFrame.LEFT;
+        ConversationCapture capture = new ConversationCapture(token);
         long identity = android.os.Binder.clearCallingIdentity();
         try {
             capture.connect();

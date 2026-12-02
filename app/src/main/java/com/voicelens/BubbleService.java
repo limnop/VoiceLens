@@ -6,9 +6,6 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.BroadcastReceiver;
-import android.content.ClipData;
-import android.content.ClipDescription;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -54,10 +51,6 @@ import static com.voicelens.BubbleSettings.*;
 public final class BubbleService extends Service {
     private static final String CHANNEL = "bubble";
     private static final String STOP = "com.voicelens.STOP";
-    private static final int BASE_FLAGS = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
-    private static final int IDLE_FLAGS = BASE_FLAGS | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
-    private static final long FOCUS_TIMEOUT_MS = 750;
     private static final long CONVERSATION_POLL_MS = 250;
     private static final long CONVERSATION_RESUME_POLL_MS = 750;
     private static final int ORANGE_WAVE = 0xFFFF9D30;
@@ -65,19 +58,13 @@ public final class BubbleService extends Service {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable commitTap = this::commitTap;
-    private final Runnable focusTimeout = () -> {
-        releaseFocus();
-        setPhase(BubbleView.Phase.IDLE);
-        signal(Color.TRANSPARENT);
-        message("无法取得读取剪贴板所需的窗口焦点");
-    };
     private final SharedPreferences.OnSharedPreferenceChangeListener settingsChanged = (preferences, key) -> {
         if (key == null || COLOR.equals(key) || OPACITY.equals(key)) updateAppearance();
         if (key == null || X.equals(key) || Y.equals(key) || PRECISE_X.equals(key)
                 || PRECISE_Y.equals(key) || SIZE.equals(key)) updateBubblePosition();
     };
-    private final SharedPreferences.OnSharedPreferenceChangeListener appRulesChanged =
-            (preferences, key) -> refreshAppRules();
+    private final SharedPreferences.OnSharedPreferenceChangeListener chatGptOperationsChanged =
+            (preferences, key) -> refreshChatGptOperations();
     private final SharedPreferences.OnSharedPreferenceChangeListener audioSettingsChanged =
             (preferences, key) -> {
                 if (RuntimePreferences.HEADPHONES_ONLY.equals(key)) refreshHeadphoneMode();
@@ -116,27 +103,29 @@ public final class BubbleService extends Service {
     private Set<Integer> expectedHeadphones = Collections.emptySet();
     private QwenSpeech speech;
     private QwenSettings qwenSettings;
-    private ReadingHandoff handoff;
     private BubbleView.Phase phase = BubbleView.Phase.IDLE;
-    private AppRules appRules;
+    private ChatGptOperations chatGptOperations;
     private Tap gestureTap;
     private Conversation conversation;
     private static boolean running;
 
     private static final class Tap {
-        AppRules.Target initialTarget;
+        final ChatGptOperations.Bindings bindings;
+        boolean startedInChatGpt;
         int count;
         long lastUp;
-        long timestamp;
         boolean awaitingUp;
         boolean committed;
+
+        Tap(ChatGptOperations.Bindings bindings) {
+            this.bindings = bindings;
+        }
     }
 
     private static final class Conversation {
         enum Capture { ACTIVE, PAUSED, DONE }
 
-        final String packageName;
-        final AppRules.Action action;
+        final ChatGptOperations.Action action;
         final long token = SystemClock.elapsedRealtimeNanos();
         final ConversationTracker tracker;
         final StringBuilder pending = new StringBuilder();
@@ -147,10 +136,9 @@ public final class BubbleService extends Service {
         boolean speaking;
         int missedFrames;
 
-        Conversation(String packageName, AppRules.Action action, String host, String key, QwenSettings.Voice voice) {
-            this.packageName = packageName;
+        Conversation(ChatGptOperations.Action action, String host, String key, QwenSettings.Voice voice) {
             this.action = action;
-            tracker = new ConversationTracker(action == AppRules.Action.CONTINUOUS);
+            tracker = new ConversationTracker(action == ChatGptOperations.Action.CONTINUOUS);
             this.host = host;
             this.key = key;
             this.voice = voice;
@@ -178,9 +166,6 @@ public final class BubbleService extends Service {
     private int positionMargin;
     private int positionRangeX;
     private int positionRangeY;
-    private long tapTimestamp;
-    private int maxAgeSeconds;
-    private boolean awaitingFocus;
     private Toast toast;
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -208,7 +193,7 @@ public final class BubbleService extends Service {
         }
 
         preferences = preferences(this);
-        appRules = new AppRules(this);
+        chatGptOperations = new ChatGptOperations(this);
         Context overlayContext = this;
         if (Build.VERSION.SDK_INT >= 30) {
             Display display = getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
@@ -217,7 +202,9 @@ public final class BubbleService extends Service {
         }
         windows = overlayContext.getSystemService(WindowManager.class);
         layout = new WindowManager.LayoutParams(0, 0,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, IDLE_FLAGS,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         layout.gravity = Gravity.TOP | Gravity.LEFT;
         layout.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
@@ -227,29 +214,17 @@ public final class BubbleService extends Service {
             layout.setFitInsetsIgnoringVisibility(true);
         }
         layout.setTitle("VoiceLens");
-        bubble = new BubbleView(overlayContext) {
-            @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
-                super.onWindowFocusChanged(hasWindowFocus);
-                if (hasWindowFocus && awaitingFocus) {
-                    main.post(() -> {
-                        if (awaitingFocus && hasWindowFocus()) readClipboard();
-                    });
-                }
-            }
-        };
+        bubble = new BubbleView(overlayContext);
         bubble.setSoundEffectsEnabled(false);
         setPhase(BubbleView.Phase.IDLE);
         bubble.setOnClickListener(view -> {
             clearTap();
-            if (phase != BubbleView.Phase.IDLE) {
-                stopReading();
-                return;
-            }
-
-            long timestamp = System.currentTimeMillis();
-            appRules.resolveTarget(target -> {
-                if (gestureTap == null && phase == BubbleView.Phase.IDLE && bubble.isAttachedToWindow()) {
-                    runAction(target, target.operations().firstReadingAction(), timestamp);
+            ShizukuBridge.get(this).isChatGptFocused(focused -> {
+                if (!focused || gestureTap != null || !bubble.isAttachedToWindow()) return;
+                if (phase != BubbleView.Phase.IDLE) {
+                    stopReading();
+                } else {
+                    runAction(chatGptOperations.bindings().firstReadingAction());
                 }
             });
         });
@@ -261,9 +236,10 @@ public final class BubbleService extends Service {
                         main.removeCallbacks(commitTap);
                         if (gestureTap == null || gestureTap.committed
                                 || event.getEventTime() - gestureTap.lastUp > ViewConfiguration.getDoubleTapTimeout()) {
-                            Tap tap = new Tap();
+                            Tap tap = new Tap(chatGptOperations.bindings());
                             gestureTap = tap;
-                            appRules.resolveTarget(target -> tap.initialTarget = target);
+                            ShizukuBridge.get(BubbleService.this).isChatGptFocused(
+                                    focused -> tap.startedInChatGpt = focused);
                         }
                         gestureTap.awaitingUp = true;
                         return true;
@@ -275,9 +251,7 @@ public final class BubbleService extends Service {
                         tap.awaitingUp = false;
                         tap.count++;
                         tap.lastUp = event.getEventTime();
-                        tap.timestamp = System.currentTimeMillis() - (SystemClock.uptimeMillis() - tap.lastUp);
-                        if (tap.count == 3 || (tap.initialTarget != null
-                                && !tap.initialTarget.operations().hasBindingAfter(tap.count))) {
+                        if (!tap.bindings.hasBindingAfter(tap.count)) {
                             commitTap();
                         } else {
                             main.postAtTime(commitTap, tap.lastUp + ViewConfiguration.getDoubleTapTimeout());
@@ -358,9 +332,8 @@ public final class BubbleService extends Service {
                 }
             }
         });
-        handoff = new ReadingHandoff(text -> text);
         preferences.registerOnSharedPreferenceChangeListener(settingsChanged);
-        appRules.preferences().registerOnSharedPreferenceChangeListener(appRulesChanged);
+        chatGptOperations.preferences().registerOnSharedPreferenceChangeListener(chatGptOperationsChanged);
         runtimePreferences = RuntimePreferences.get(this);
         runtimePreferences.registerOnSharedPreferenceChangeListener(audioSettingsChanged);
         IntentFilter noisy = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
@@ -384,32 +357,37 @@ public final class BubbleService extends Service {
         Tap tap = gestureTap;
         if (tap == null || tap.committed || tap.awaitingUp) return;
         tap.committed = true;
-        appRules.resolveTarget(target -> {
+        ChatGptOperations.Action action = tap.bindings.action(tap.count);
+        if (action == ChatGptOperations.Action.NONE) {
+            clearTap();
+            return;
+        }
+        ShizukuBridge.get(this).isChatGptFocused(focused -> {
             if (gestureTap != tap || !bubble.isAttachedToWindow()) return;
             clearTap();
-            if (!target.equals(tap.initialTarget) || SystemClock.uptimeMillis() - tap.lastUp > 1500) return;
-            runAction(target, target.operations().action(tap.count), tap.timestamp);
+            if (focused && tap.startedInChatGpt && SystemClock.uptimeMillis() - tap.lastUp <= 1500) {
+                runAction(action);
+            }
         });
     }
 
-    private void runAction(AppRules.Target target, AppRules.Action action, long timestamp) {
-        if (action == AppRules.Action.NONE) return;
-        if (action == AppRules.Action.STOP) {
+    private void runAction(ChatGptOperations.Action action) {
+        if (action == ChatGptOperations.Action.NONE) return;
+        if (action == ChatGptOperations.Action.STOP) {
             if (phase != BubbleView.Phase.IDLE) stopReading();
             return;
         }
         if (phase != BubbleView.Phase.IDLE) {
-            boolean sameAction = conversation == null ? action == AppRules.Action.CLIPBOARD
-                    : action == conversation.action && conversation.packageName.equals(target.packageName());
+            boolean sameAction = conversation != null && action == conversation.action;
             stopReading();
             if (sameAction) return;
         }
-        activate(target.packageName(), action, timestamp);
+        activate(action);
     }
 
-    private void refreshAppRules() {
-        appRules.refresh();
-        if (conversation != null && !appRules.operations(conversation.packageName).contains(conversation.action)) {
+    private void refreshChatGptOperations() {
+        clearTap();
+        if (conversation != null && !chatGptOperations.bindings().contains(conversation.action)) {
             stopReading();
         }
     }
@@ -426,7 +404,7 @@ public final class BubbleService extends Service {
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_voice)
                 .setContentTitle("VoiceLens")
-                .setContentText("按应用规则触发朗读")
+                .setContentText("在 ChatGPT 中触发朗读")
                 .setContentIntent(open)
                 .addAction(new Notification.Action.Builder(null, "关闭悬浮球", stop).build())
                 .setOngoing(true)
@@ -508,21 +486,11 @@ public final class BubbleService extends Service {
         updateBubblePosition();
     }
 
-    private void activate(String packageName, AppRules.Action action, long timestamp) {
+    private void activate(ChatGptOperations.Action action) {
         boolean strict = headphonesOnly();
         Set<Integer> available = output.available(strict);
         if (strict && available.isEmpty()) {
             headphonesOffline(true);
-            return;
-        }
-        if (action == AppRules.Action.CLIPBOARD) {
-            expectedHeadphones = available;
-            requestRead(timestamp);
-            return;
-        }
-        if (!ConversationSource.supports(packageName)) {
-            signal(ORANGE_WAVE);
-            message("暂未适配此应用的对话回复");
             return;
         }
         Conversation session;
@@ -534,7 +502,7 @@ public final class BubbleService extends Service {
                 message("请先配置 Qwen API Key");
                 return;
             }
-            session = new Conversation(packageName, action, host, key, qwenSettings.voice());
+            session = new Conversation(action, host, key, qwenSettings.voice());
         } catch (GeneralSecurityException | IOException | RuntimeException error) {
             signal(RED_WAVE);
             return;
@@ -542,7 +510,7 @@ public final class BubbleService extends Service {
         conversation = session;
         expectedHeadphones = available;
         setPhase(session.standby());
-        ShizukuBridge.get(this).openConversation(session.token, packageName,
+        ShizukuBridge.get(this).openConversation(session.token,
                 frame -> onConversationFrame(session, frame));
     }
 
@@ -555,7 +523,7 @@ public final class BubbleService extends Service {
             }
             case ConversationFrame.OK -> {
                 session.missedFrames = 0;
-                if (session.action == AppRules.Action.LATEST) {
+                if (session.action == ChatGptOperations.Action.LATEST) {
                     String completed = frame.reply().completedReply().trim();
                     if (completed.isEmpty()) {
                         signal(Color.TRANSPARENT);
@@ -567,7 +535,7 @@ public final class BubbleService extends Service {
                     return;
                 }
                 ConversationTracker.Update update = session.tracker.accept(frame.reply());
-                if (update.replyStarted() && session.action == AppRules.Action.CONTINUOUS) {
+                if (update.replyStarted() && session.action == ChatGptOperations.Action.CONTINUOUS) {
                     session.pending.setLength(0);
                     if (session.speaking) {
                         speech.cancel();
@@ -578,7 +546,7 @@ public final class BubbleService extends Service {
                     if (session.pending.length() != 0) session.pending.append('\n');
                     session.pending.append(segment);
                 }
-                if (update.replyEnded() && session.action == AppRules.Action.NEXT) {
+                if (update.replyEnded() && session.action == ChatGptOperations.Action.NEXT) {
                     endConversationCapture(session);
                 }
                 playConversation(session);
@@ -611,7 +579,7 @@ public final class BubbleService extends Service {
 
     private void pauseConversation(Conversation session) {
         boolean replyInProgress = session.tracker.pause();
-        if (session.action == AppRules.Action.LATEST || (!replyInProgress && session.action == AppRules.Action.NEXT)) {
+        if (session.action == ChatGptOperations.Action.LATEST || (!replyInProgress && session.action == ChatGptOperations.Action.NEXT)) {
             endConversationCapture(session);
         } else {
             ShizukuBridge.get(this).closeConversation(session.token);
@@ -626,11 +594,11 @@ public final class BubbleService extends Service {
         main.postDelayed(() -> {
             if (conversation != session || session.capture != Conversation.Capture.PAUSED) return;
             ShizukuBridge shizuku = ShizukuBridge.get(this);
-            shizuku.focusedPackage(packageName -> {
+            shizuku.isChatGptFocused(focused -> {
                 if (conversation != session || session.capture != Conversation.Capture.PAUSED) return;
-                if (session.packageName.equals(packageName)) {
+                if (focused) {
                     session.capture = Conversation.Capture.ACTIVE;
-                    shizuku.openConversation(session.token, packageName,
+                    shizuku.openConversation(session.token,
                             frame -> onConversationFrame(session, frame));
                 } else {
                     waitForConversationApp(session);
@@ -678,22 +646,9 @@ public final class BubbleService extends Service {
         endConversationCapture(session);
     }
 
-    private void requestRead(long timestamp) {
-        if (awaitingFocus || handoff == null) return;
-        setPhase(BubbleView.Phase.PREPARING);
-        tapTimestamp = timestamp;
-        maxAgeSeconds = preferences.getInt(AGE, DEFAULT_AGE);
-        awaitingFocus = true;
-        layout.flags = BASE_FLAGS | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
-        windows.updateViewLayout(bubble, layout);
-        main.postDelayed(focusTimeout, FOCUS_TIMEOUT_MS);
-        if (bubble.hasWindowFocus()) readClipboard();
-    }
-
     private void stopReading() {
         Log.d("VoiceLensSpeech", "Reading interrupted during " + phase);
         speech.cancel();
-        if (awaitingFocus) releaseFocus();
         stopConversation();
         setPhase(BubbleView.Phase.IDLE);
     }
@@ -741,81 +696,8 @@ public final class BubbleService extends Service {
             case PLAYING -> "正在朗读";
             case WAIT_NEXT -> "等待下一次回复";
             case LISTENING -> "持续监听回复";
-            case PAUSED -> "对话监听已暂停，返回应用后恢复";
+            case PAUSED -> "对话监听已暂停，返回 ChatGPT 后恢复";
         });
-    }
-
-    private void readClipboard() {
-        if (!checkOutputBeforeReading()) return;
-        String playback;
-        String apiKey;
-        String host;
-        boolean accepted = false;
-        ClipboardManager clipboard = getSystemService(ClipboardManager.class);
-        try {
-            String text = freshClipboardText(clipboard);
-            if (text == null) {
-                signal(Color.TRANSPARENT);
-                return;
-            }
-
-            try {
-                playback = handoff.accept(text);
-            } catch (ReadingHandoff.ProcessingException | RuntimeException error) {
-                signal(ORANGE_WAVE);
-                return;
-            }
-
-            try {
-                host = QwenSettings.normalizeHost(qwenSettings.host());
-                apiKey = qwenSettings.readKey();
-            } catch (GeneralSecurityException | IOException | RuntimeException error) {
-                signal(RED_WAVE);
-                return;
-            }
-            if (!QwenSettings.isValidKey(apiKey)) {
-                signal(RED_WAVE);
-                return;
-            }
-            accepted = true;
-        } catch (SecurityException error) {
-            signal(Color.TRANSPARENT);
-            message("系统限制了剪贴板访问");
-            return;
-        } finally {
-            releaseFocus();
-            if (!accepted) setPhase(BubbleView.Phase.IDLE);
-        }
-        try {
-            if (checkOutputBeforeReading()) {
-                speech.read(playback, host, apiKey, qwenSettings.voice(), expectedHeadphones, headphonesOnly());
-            }
-        } catch (RuntimeException error) {
-            setPhase(BubbleView.Phase.IDLE);
-            signal(RED_WAVE);
-        }
-    }
-
-    private String freshClipboardText(ClipboardManager clipboard) {
-        ClipDescription description = clipboard.getPrimaryClipDescription();
-        if (description == null || !isFresh(description.getTimestamp())
-                || !description.hasMimeType("text/*")) return null;
-
-        ClipData clip = clipboard.getPrimaryClip();
-        if (clip == null || clip.getDescription().getTimestamp() != description.getTimestamp()) {
-            return null;
-        }
-        StringBuilder text = new StringBuilder();
-        for (int i = 0; i < clip.getItemCount(); i++) {
-            CharSequence item = clip.getItemAt(i).getText();
-            if (item == null || item.toString().codePoints().allMatch(
-                    character -> Character.isWhitespace(character) || Character.isSpaceChar(character))) {
-                continue;
-            }
-            if (text.length() != 0) text.append('\n');
-            text.append(item);
-        }
-        return text.length() == 0 ? null : text.toString();
     }
 
     private void signal(int color) {
@@ -830,19 +712,6 @@ public final class BubbleService extends Service {
             vibrator.vibrate(VibrationEffect.createOneShot(duration, amplitude),
                     new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build());
         }
-    }
-
-    private boolean isFresh(long clipboardTimestamp) {
-        if (clipboardTimestamp <= 0) return false;
-        long age = tapTimestamp - clipboardTimestamp;
-        return age >= 0 && age <= maxAgeSeconds * 1000L;
-    }
-
-    private void releaseFocus() {
-        awaitingFocus = false;
-        main.removeCallbacks(focusTimeout);
-        layout.flags = IDLE_FLAGS;
-        if (bubble != null && bubble.isAttachedToWindow()) windows.updateViewLayout(bubble, layout);
     }
 
     private void message(String text) {
@@ -863,7 +732,9 @@ public final class BubbleService extends Service {
         stopConversation();
         main.removeCallbacksAndMessages(null);
         if (preferences != null) preferences.unregisterOnSharedPreferenceChangeListener(settingsChanged);
-        if (appRules != null) appRules.preferences().unregisterOnSharedPreferenceChangeListener(appRulesChanged);
+        if (chatGptOperations != null) {
+            chatGptOperations.preferences().unregisterOnSharedPreferenceChangeListener(chatGptOperationsChanged);
+        }
         if (bubble != null) windows.removeViewImmediate(bubble);
         if (toast != null) toast.cancel();
         super.onDestroy();

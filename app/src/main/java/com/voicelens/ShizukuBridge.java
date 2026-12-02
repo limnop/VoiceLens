@@ -126,23 +126,23 @@ final class ShizukuBridge {
         }
     }
 
-    void focusedPackage(Consumer<String> callback) {
+    void isChatGptFocused(Consumer<Boolean> callback) {
         if (!power.isInteractive() || keyguard.isKeyguardLocked()) {
-            callback.accept(null);
+            callback.accept(false);
             return;
         }
         long queuedAt = SystemClock.elapsedRealtime();
-        call(remote -> SystemClock.elapsedRealtime() - queuedAt <= 750 ? remote.focusedPackage() : null,
-                packageName -> callback.accept(!power.isInteractive() || keyguard.isKeyguardLocked()
-                        ? null : packageName));
+        call(remote -> SystemClock.elapsedRealtime() - queuedAt <= 750 && remote.isChatGptFocused(),
+                focused -> callback.accept(Boolean.TRUE.equals(focused)
+                        && power.isInteractive() && !keyguard.isKeyguardLocked()));
     }
 
     void setBatteryExemption(boolean enabled, Consumer<Boolean> callback) {
         call(remote -> remote.setBatteryExemption(enabled), result -> callback.accept(Boolean.TRUE.equals(result)));
     }
 
-    void openConversation(long token, String packageName, Consumer<ConversationFrame> callback) {
-        conversationCall(remote -> remote.openConversation(token, packageName), callback);
+    void openConversation(long token, Consumer<ConversationFrame> callback) {
+        conversationCall(remote -> remote.openConversation(token), callback);
     }
 
     void captureConversation(long token, Consumer<ConversationFrame> callback) {

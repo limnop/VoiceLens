@@ -9,10 +9,13 @@ import java.util.Set;
 
 /** Reads the assistant renderer and generation controls in ChatGPT for Android. */
 final class ConversationSource {
-    private static final String CHATGPT = "com.openai.chatgpt";
-    // Class reported by the ChatGPT 1.2026.321 assistant renderer. User bubbles have
-    // a separate native hierarchy. Fail closed when the renderer is unrecognized.
-    private static final String ASSISTANT_RENDERER = "pie1";
+    static final String CHATGPT_PACKAGE = "com.openai.chatgpt";
+    // ChatGPT reports an obfuscated class name for the native assistant renderer.
+    // User bubbles use a separate Compose text hierarchy.
+    private static final String ASSISTANT_RENDERER_321 = "pie1";
+    private static final String ASSISTANT_RENDERER_328 = "wfg1";
+    private static final String VIEW = "android.view.View";
+    private static final String TEXT_VIEW = "android.widget.TextView";
     private static final int MAX_NODES = 3000;
     private static final int MAX_REPLY_CHARS = 48_000;
     private static final Set<String> STOP_GENERATING = new HashSet<>(Arrays.asList(
@@ -20,19 +23,17 @@ final class ConversationSource {
             "stop", "stop generating", "stop response", "stop generating response"));
     private static final Set<String> REPLY_ACTION = new HashSet<>(Arrays.asList(
             "朗读", "大声朗读", "読み上げ", "read aloud", "read response aloud"));
+    private static final Set<String> WORK_PROGRESS = new HashSet<>(Arrays.asList(
+            "处理中", "處理中", "processing"));
 
     private final Set<Integer> existing = new HashSet<>();
     private Reply previous;
     private Reply streaming;
     private int idleFrames;
 
-    static boolean supports(String packageName) {
-        return CHATGPT.equals(packageName);
-    }
-
     ConversationTracker.Frame read(AccessibilityNodeInfo root) {
-        Scan scan = new Scan();
-        Branch branch = scan.visit(root, false, 0);
+        Scan scan = new Scan(previous);
+        Branch branch = scan.visit(root, false, 0, null);
         Reply latest = branch.latest();
         Reply completed = branch.completed();
         if (scan.generating) {
@@ -83,18 +84,30 @@ final class ConversationSource {
         private static final Branch EMPTY = new Branch(null, null, false);
     }
 
+    private static final class ComposeRow {
+        final StringBuilder text = new StringBuilder();
+        boolean prompt;
+        boolean readAloud;
+    }
+
     private static final class Scan {
         final Set<Integer> renderers = new HashSet<>();
         final Set<Integer> finalized = new HashSet<>();
+        final Reply previous;
         boolean generating;
         int remaining = MAX_NODES;
 
-        Branch visit(AccessibilityNodeInfo node, boolean inControl, int depth) {
+        Scan(Reply previous) {
+            this.previous = previous;
+        }
+
+        Branch visit(AccessibilityNodeInfo node, boolean inControl, int depth, ComposeRow row) {
             if (--remaining < 0 || depth > 110 || !node.isVisibleToUser() || node.isEditable()) {
                 return Branch.EMPTY;
             }
             CharSequence cls = node.getClassName();
-            if (cls != null && ASSISTANT_RENDERER.contentEquals(cls)) {
+            if (cls != null && (ASSISTANT_RENDERER_321.contentEquals(cls)
+                    || ASSISTANT_RENDERER_328.contentEquals(cls))) {
                 StringBuilder text = new StringBuilder();
                 readRenderedText(node, text, depth);
                 if (text.length() == 0) return Branch.EMPTY;
@@ -108,6 +121,17 @@ final class ConversationSource {
                 generating = true;
             }
             boolean action = click && matches(REPLY_ACTION, node.getContentDescription(), node.getText());
+            if (row != null) {
+                row.prompt |= !inControl && node.isClickable() && node.isLongClickable();
+                row.readAloud |= action;
+                if (!click && cls != null && TEXT_VIEW.contentEquals(cls)) {
+                    appendText(row.text, node.getText());
+                }
+            }
+            // Work uses Compose message rows in the conversation's scrolling list.
+            boolean messageList = row == null && !click && cls != null && VIEW.contentEquals(cls)
+                    && node.isScrollable();
+            boolean followsPrompt = false;
             Reply latest = null;
             Reply completed = null;
             for (int i = 0; remaining > 0 && i < node.getChildCount(); i++) {
@@ -115,7 +139,15 @@ final class ConversationSource {
                 if (child == null) continue;
                 Branch branch;
                 try {
-                    branch = visit(child, click, depth + 1);
+                    CharSequence childClass = messageList ? child.getClassName() : null;
+                    ComposeRow item = messageList && childClass != null && VIEW.contentEquals(childClass)
+                            ? new ComposeRow() : null;
+                    branch = visit(child, click, depth + 1, item != null ? item : row);
+                    if (item != null) {
+                        branch = composeReply(child, item, followsPrompt, branch);
+                        if (item.prompt) followsPrompt = true;
+                        else if (branch.latest() != null) followsPrompt = false;
+                    }
                 } finally {
                     child.recycle();
                 }
@@ -132,19 +164,26 @@ final class ConversationSource {
             return new Branch(latest, completed, action);
         }
 
+        private Branch composeReply(AccessibilityNodeInfo node, ComposeRow item, boolean followsPrompt,
+                                    Branch branch) {
+            if (branch.latest() != null || item.text.length() == 0 || item.prompt) return branch;
+            int id = node.hashCode();
+            boolean sameRow = previous != null && previous.id() == id;
+            if (!item.readAloud && (!(followsPrompt || sameRow) || matches(WORK_PROGRESS, item.text, null))) {
+                return branch;
+            }
+            Reply reply = new Reply(id, item.text.toString());
+            renderers.add(id);
+            if (item.readAloud) finalized.add(id);
+            return new Branch(reply, item.readAloud ? reply : null, false);
+        }
+
         private void readRenderedText(AccessibilityNodeInfo node, StringBuilder text, int depth) {
             if (--remaining < 0 || depth > 110 || text.length() >= MAX_REPLY_CHARS || node.isEditable()) return;
             CharSequence cls = node.getClassName();
             CharSequence field = node.getText();
-            if (cls != null && "android.widget.TextView".contentEquals(cls) && field != null) {
-                String part = field.toString().trim();
-                if (!part.isEmpty()) {
-                    int available = MAX_REPLY_CHARS - text.length() - 1;
-                    if (available > 0) {
-                        if (text.length() != 0) text.append('\n');
-                        text.append(part, 0, Math.min(part.length(), available));
-                    }
-                }
+            if (cls != null && TEXT_VIEW.contentEquals(cls) && field != null) {
+                appendText(text, field);
                 return;
             }
             for (int i = 0; remaining > 0 && i < node.getChildCount(); i++) {
@@ -157,6 +196,15 @@ final class ConversationSource {
                 }
             }
         }
+    }
+
+    private static void appendText(StringBuilder text, CharSequence field) {
+        if (field == null) return;
+        String part = field.toString().trim();
+        int available = MAX_REPLY_CHARS - text.length() - 1;
+        if (part.isEmpty() || available <= 0) return;
+        if (text.length() != 0) text.append('\n');
+        text.append(part, 0, Math.min(part.length(), available));
     }
 
     private static boolean matches(Set<String> choices, CharSequence first, CharSequence second) {

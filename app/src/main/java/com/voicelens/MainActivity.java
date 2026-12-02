@@ -21,11 +21,13 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
+import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -93,7 +95,7 @@ public final class MainActivity extends Activity {
         TextView title = text("VoiceLens", 34, INK);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         content.addView(title);
-        TextView instructions = text("默认双击悬浮球朗读剪贴板，单击中断。可按应用分别设置单击、双击和三击。", 15, MUTED);
+        TextView instructions = text("连接 Shizuku 后，在 ChatGPT 中点击悬浮球，即可朗读或监听回复。", 15, MUTED);
         addWithGap(content, instructions, 6);
 
         LinearLayout actions = new LinearLayout(this);
@@ -111,7 +113,7 @@ public final class MainActivity extends Activity {
         addWithGap(content, actions, 20);
 
         LinearLayout qwen = panel(content, "Qwen 朗读");
-        addWithGap(qwen, text("触发朗读时，文本会发送到阿里云百炼。", 13, MUTED), 6);
+        addWithGap(qwen, text("朗读的 ChatGPT 回复会发送到阿里云百炼。", 13, MUTED), 6);
         qwenButton = button("", false);
         refreshQwenButton();
         qwenButton.setOnClickListener(view -> configureQwen());
@@ -138,9 +140,9 @@ public final class MainActivity extends Activity {
 
         balancePanel = new BalancePanel(this, panel(content, "阿里云现金余额"));
 
-        Button appRules = button("应用操作集", false);
-        appRules.setOnClickListener(view -> startActivity(new Intent(this, AppRulesActivity.class)));
-        addWithGap(content, appRules, 14);
+        Button operations = button("ChatGPT 操作集", false);
+        operations.setOnClickListener(view -> configureChatGptOperations());
+        addWithGap(content, operations, 14);
         runtimePanel = new RuntimePanel(this, panel(content, "后台与 Shizuku"));
 
         LinearLayout appearance = panel(content, "悬浮球外观");
@@ -167,10 +169,6 @@ public final class MainActivity extends Activity {
         addWithGap(position, text("也可以长按悬浮球，震动后拖到想要的位置。", 13, MUTED), 6);
         positionX = slider(position, "横向", X, DEFAULT_X, 0, 100, "%");
         positionY = slider(position, "纵向", Y, DEFAULT_Y, 0, 100, "%");
-
-        LinearLayout clipboard = panel(content, "剪贴板");
-        slider(clipboard, "有效时间", AGE, DEFAULT_AGE, 1, 120, " 秒");
-        addWithGap(clipboard, text("触发朗读时，只读取有效时间内复制的非空文本。", 13, MUTED), 4);
     }
 
     @Override protected void onStart() {
@@ -191,6 +189,45 @@ public final class MainActivity extends Activity {
     private void refreshPosition() {
         positionX.setProgress(settings.getInt(X, DEFAULT_X));
         positionY.setProgress(settings.getInt(Y, DEFAULT_Y));
+    }
+
+    private void configureChatGptOperations() {
+        ChatGptOperations operations = new ChatGptOperations(this);
+        ChatGptOperations.Bindings current = operations.bindings();
+        ChatGptOperations.Action[] actions = ChatGptOperations.Action.values();
+        String[] labels = Arrays.stream(actions).map(action -> action.label).toArray(String[]::new);
+        ArrayAdapter<String> choices = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, labels);
+        choices.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+
+        LinearLayout form = column();
+        form.setPadding(dp(24), dp(8), dp(24), 0);
+        String[] gestures = {"单击", "双击", "三击"};
+        Spinner[] inputs = new Spinner[gestures.length];
+        for (int i = 0; i < gestures.length; i++) {
+            TextView label = text(gestures[i], 14, MUTED);
+            Spinner input = new Spinner(this, Spinner.MODE_DROPDOWN);
+            input.setId(View.generateViewId());
+            label.setLabelFor(input.getId());
+            input.setAdapter(choices);
+            input.setSelection(current.action(i + 1).ordinal());
+            input.setMinimumHeight(dp(48));
+            addWithGap(form, label, 8);
+            form.addView(input, new LinearLayout.LayoutParams(-1, -2));
+            inputs[i] = input;
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        new AlertDialog.Builder(this)
+                .setTitle("ChatGPT 操作集")
+                .setView(scroll)
+                .setNeutralButton("恢复默认", (dialog, which) -> operations.save(ChatGptOperations.Bindings.DEFAULT))
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", (dialog, which) -> operations.save(new ChatGptOperations.Bindings(
+                        actions[inputs[0].getSelectedItemPosition()],
+                        actions[inputs[1].getSelectedItemPosition()],
+                        actions[inputs[2].getSelectedItemPosition()])))
+                .show();
     }
 
     private void configureVoice() {

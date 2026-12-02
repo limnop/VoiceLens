@@ -10,10 +10,6 @@
 
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
     </queries>
 
     <application android:label="VoiceLens" android:icon="@mipmap/ic_launcher"
@@ -24,7 +20,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".AppRulesActivity" android:exported="false" />
         <provider android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"
             android:multiprocess="false"
@@ -34,7 +29,7 @@
         <service android:name=".BubbleService" android:exported="false"
             android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps a user-enabled reading bubble visible across apps to read newly copied text on an explicit gesture." />
+                android:value="Keeps a user-enabled ChatGPT reading bubble available for gesture-triggered speech and reply monitoring." />
         </service>
     </application>
 </manifest>
